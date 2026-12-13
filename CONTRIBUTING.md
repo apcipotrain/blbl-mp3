@@ -21,3 +21,7 @@
 ## 提交拉取请求
 
 在拉取请求中说明改动解决的问题、使用者能观察到的变化和验证结果。修复可复现的错误时，请尽量附上覆盖该情形的测试。引入第三方代码或更换随包二进制时，注明来源、版本、许可，并同步更新 [第三方说明](THIRD_PARTY_NOTICES.md)。
+
+## 发布 Windows 版本
+
+维护者在 `main` 更新 `VERSION`（例如 `0.1.0`）会启动发布构建。GitHub Actions 从固定源码构建 FFmpeg，在 Windows 上打包、运行测试，成功后为该提交创建同名版本标签（如 `v0.1.0`）和 Release。下载页提供便携包、FFmpeg 对应源码和 SHA-256 校验文件。尚未发布的版本也可从 Actions 手动重跑 **Publish Windows package**。

@@ -1,4 +1,4 @@
-param([string]$FfmpegPath)
+param([string]$FfmpegPath, [string]$FfmpegLicenses)
 
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
@@ -44,9 +44,12 @@ try {
     & $packagedFfmpeg -hide_banner -loglevel error -f lavfi -i 'anullsrc=r=44100:cl=mono' -t 0.1 -c:a libmp3lame -f mp3 -y NUL
     if ($LASTEXITCODE -ne 0) { throw 'The packaged FFmpeg MP3 encoding check failed.' }
 
-    Copy-Item -LiteralPath 'README.md','LICENSE','THIRD_PARTY_NOTICES.md','CONTRIBUTING.md','SECURITY.md' -Destination $bundle
+    Copy-Item -LiteralPath 'README.md','VERSION','LICENSE','THIRD_PARTY_NOTICES.md','CONTRIBUTING.md','SECURITY.md' -Destination $bundle
     $licenses = (New-Item -ItemType Directory -Force -Path (Join-Path $bundle 'licenses')).FullName
     Copy-Item -LiteralPath 'licenses\FFmpeg-GPL-3.0.txt' -Destination $licenses
+    if ($FfmpegLicenses) {
+        Copy-Item -Path (Join-Path $FfmpegLicenses '*.txt') -Destination $licenses
+    }
     $ffmpegNotice = @(
         'https://ffmpeg.org/download.html'
         'https://github.com/FFmpeg/FFmpeg'

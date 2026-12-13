@@ -12,6 +12,8 @@
 
 ## 核对 FFmpeg 构建
 
+GitHub Release 的 Windows 便携包使用从源码编译的 FFmpeg 9.0.2（提交 `946fcce07b6dcd0331c8cc609192aeff5e1924f8`）、LAME 3.100 和 zlib 1.3.1。FFmpeg 以独立进程在本机处理音频，构建启用了 GPL 和 version3。随包的 `licenses/` 目录保留了 FFmpeg、LAME 和 zlib 的许可。每个下载页附有 `FFmpeg-corresponding-source.zip`，内含这三个组件的完整源文件、校验值和实际使用的构建脚本。在安装了脚本所列编译工具的 Ubuntu 24.04 上，解压此源码包后运行 `bash build-release-ffmpeg.sh encoder` 即可离线重建编码器。[公开发布页](https://github.com/apcipotrain/blbl-mp3/releases)
+
 当前默认使用 `imageio-ffmpeg==0.8.2` 的 Windows x64 wheel，其中的可执行文件自报版本为 `9.0.2-essentials_build-www.gyan.dev`。该文件的 SHA-256 为 `3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec`。打包脚本将实际使用文件的 SHA-256、版本、配置和许可输出写入 `licenses/FFmpeg.txt`。使用自定义构建时，请以该次记录为准。[FFmpeg 9.0.2 源码](https://github.com/FFmpeg/FFmpeg/tree/n9.0.2) · [Gyan 构建与库列表](https://www.gyan.dev/ffmpeg/builds/)
 
 ## 发布源码与便携包

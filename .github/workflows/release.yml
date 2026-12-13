@@ -1,0 +1,95 @@
+name: Publish Windows package
+
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
+
+jobs:
+  encoder:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Read release version
+        id: version
+        run: |
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Install Windows cross compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix nasm
+      - name: Build FFmpeg and archive its corresponding source
+        run: bash tools/build-release-ffmpeg.sh encoder
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: encoder
+          path: encoder/
+          if-no-files-found: error
+
+  package:
+    needs: encoder
+    runs-on: windows-2022
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: encoder
+          path: encoder
+      - name: Build the portable ZIP
+        run: |
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./build.ps1 -FfmpegPath (Resolve-Path encoder/ffmpeg.exe) -FfmpegLicenses (Resolve-Path encoder/licenses)
+      - name: Test using the packaged FFmpeg
+        run: |
+          $env:PATH = (Resolve-Path dist/BiliMP3/_internal).Path + ';' + $env:PATH
+          ./.venv/Scripts/python.exe -m unittest discover -s tests -v
+      - name: Verify archives and publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.encoder.outputs.tag }}
+        run: |
+          $zip = 'dist/BiliMP3-Windows.zip'
+          $src = 'encoder/FFmpeg-corresponding-source.zip'
+          foreach ($file in $zip,$src) {
+              python -c "import sys, zipfile; z=zipfile.ZipFile(sys.argv[1]); sys.exit(z.testzip())" $file
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $sums = foreach ($file in $zip,$src) {
+              (Get-FileHash $file).Hash.ToLowerInvariant() + '  ' + (Split-Path -Leaf $file)
+          }
+          $sums | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          $notes = @(
+              'Windows x64 用户请下载 **BiliMP3-Windows.zip**，完整解压后双击 BiliMP3.exe。'
+              ''
+              '支持分次添加文件和 B 站链接，导出中可以继续追加。任务列表分别显示等待、处理、完成、失败和取消状态。'
+              ''
+              'FFmpeg-corresponding-source.zip 提供随包 FFmpeg、LAME、zlib 的对应源码及构建脚本。SHA256SUMS.txt 提供两个 ZIP 的 SHA-256 校验值。'
+          )
+          $notes | Set-Content dist/release-notes.md -Encoding utf8
+          gh release create $env:TAG $zip $src dist/SHA256SUMS.txt --target $env:GITHUB_SHA --title "哔哩 MP3 $env:TAG" --notes-file dist/release-notes.md

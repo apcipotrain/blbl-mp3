@@ -37,16 +37,16 @@ def collect_sources(text: str) -> list[str]:
 
 
 def run_batch(sources: list[str], folder: Path, bitrate: int, name: str,
-              stop: threading.Event, events: queue.Queue) -> None:
+              stop: threading.Event, events: queue.Queue, *, offset: int = 0) -> None:
     """Send row updates to the UI thread. Each source has its own outcome."""
     for index, source in enumerate(sources):
         if stop.is_set():
             events.put(("row", index, "已取消", "未开始"))
             continue
         filename = name
-        if name and len(sources) > 1:
+        if name and (len(sources) > 1 or offset):
             base = name[:-4] if name.lower().endswith(".mp3") else name
-            filename = f"{base}-{index + 1:02d}"
+            filename = f"{base}-{offset + index + 1:02d}"
         events.put(("row", index, "处理中", "准备导出"))
         last_update = 0.0
         last_detail = ""
@@ -87,11 +87,15 @@ class ExportWindow:
         self.running = False
         self.closing = False
         self.controls = []
+        self.input_controls = []
+        self.pending = []
+        self.active_rows = []
+        self.finished_in_run = 0
         self.folder = tk.StringVar(value=str(Path.home() / "Music" / "BiliMP3"))
         self.bitrate = tk.StringVar(value="192")
         self.name = tk.StringVar()
         self.status = tk.StringVar(value="等待添加来源")
-        self.detail = tk.StringVar(value="选中任务可查看完整路径或错误信息")
+        self.detail = tk.StringVar(value="选中一项可查看完整来源和导出结果")
         self._style()
         body = ttk.Frame(root, padding=(22, 15))
         body.grid(sticky="nsew")
@@ -146,15 +150,17 @@ class ExportWindow:
         pane = ttk.Frame(parent, style="Panel.TFrame", padding=(14, 9))
         pane.grid(row=1, sticky="ew", pady=(0, 7))
         pane.columnconfigure(0, weight=1)
-        ttk.Label(pane, text="视频链接或本地文件（每行一项）", style="Section.TLabel").grid(
+        ttk.Label(pane, text="添加来源（每行一项）", style="Section.TLabel").grid(
             row=0, column=0, sticky="w")
-        paste = ttk.Button(pane, text="粘贴链接", command=self.paste)
+        paste = ttk.Button(pane, text="粘贴并加入", command=self.paste)
         files = ttk.Button(pane, text="添加文件…", command=self.pick_files)
+        add = ttk.Button(pane, text="加入队列", command=self.submit_text)
         paste.grid(row=0, column=1, padx=(0, 6))
-        files.grid(row=0, column=2)
+        files.grid(row=0, column=2, padx=(0, 6))
+        add.grid(row=0, column=3)
         box = ttk.Frame(pane)
-        box.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(7, 0))
-        self.sources = tk.Text(box, height=3, wrap="none", relief="flat", undo=True,
+        box.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(7, 0))
+        self.sources = tk.Text(box, height=2, wrap="none", relief="flat", undo=True,
                                font=(FONT, 10), background="#f8faf9", foreground=INK,
                                padx=6, pady=4, highlightthickness=1, highlightcolor=ACCENT,
                                highlightbackground="#c6d6d2")
@@ -162,7 +168,7 @@ class ExportWindow:
         self.sources.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         self.sources.pack(fill="both", expand=True)
-        self.controls.extend((paste, files))
+        self.input_controls.extend((paste, files, add, self.sources))
 
     def _settings_panel(self, parent):
         pane = ttk.Frame(parent, style="Panel.TFrame", padding=(14, 10))
@@ -192,11 +198,14 @@ class ExportWindow:
         pane.rowconfigure(1, weight=1)
         head = ttk.Frame(pane, style="Panel.TFrame")
         head.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        ttk.Label(head, text="导出记录", style="Section.TLabel").pack(side="left")
+        ttk.Label(head, text="任务列表", style="Section.TLabel").pack(side="left")
         ttk.Button(head, text="打开保存目录", command=self.open_folder).pack(side="right")
-        self.rows = ttk.Treeview(pane, show="headings", selectmode="browse", height=4,
-                                 columns=("source", "state", "detail"))
-        for key, title, width, stretch in (("source", "来源", 225, True), ("state", "状态", 78, False),
+        self.remove_button = ttk.Button(head, text="移除所选待导出项", command=self.remove_pending)
+        self.remove_button.pack(side="right", padx=6)
+        self.rows = ttk.Treeview(pane, show="headings", selectmode="extended", height=6,
+                                 columns=("label", "state", "detail", "source"),
+                                 displaycolumns=("label", "state", "detail"))
+        for key, title, width, stretch in (("label", "文件名 / 链接", 225, True), ("state", "状态", 78, False),
                                            ("detail", "进度 / 结果", 240, True)):
             self.rows.heading(key, text=title, anchor="w")
             self.rows.column(key, width=width, minwidth=60, stretch=stretch)
@@ -217,19 +226,38 @@ class ExportWindow:
         ttk.Label(foot, textvariable=self.status).pack(side="left")
         self.start_button = ttk.Button(foot, text="开始导出 MP3", command=self.start, style="Go.TButton")
         self.start_button.pack(side="right")
-        self.cancel_button = ttk.Button(foot, text="取消", command=self.cancel, state="disabled")
+        self.cancel_button = ttk.Button(foot, text="取消本轮", command=self.cancel, state="disabled")
         self.cancel_button.pack(side="right", padx=8)
 
-    def append_sources(self, text):
-        if text.strip():
-            if self.sources.get("1.0", "end-1c").strip():
-                self.sources.insert("end-1c", "\n")
-            self.sources.insert("end-1c", text.strip())
-            self.sources.see("end")
+    def enqueue(self, sources):
+        if not sources or self.closing or (self.running and self.stop.is_set()):
+            return
+        for source in sources:
+            label = source if "://" in source else Path(source).name or source
+            row = self.rows.insert("", "end", values=(label, "等待中", "等待导出", source))
+            self.pending.append(row)
+        if not self.rows.selection():
+            self.rows.selection_set(self.pending[0])
+        self.update_status()
+
+    def submit_text(self):
+        sources = collect_sources(self.sources.get("1.0", "end-1c"))
+        if sources:
+            self.enqueue(sources)
+            self.sources.delete("1.0", "end")
+
+    def remove_pending(self):
+        selected = set(self.rows.selection())
+        removed = [row for row in self.pending if row in selected]
+        if removed:
+            self.pending = [row for row in self.pending if row not in selected]
+            self.rows.delete(*removed)
+            self.show_detail()
+            self.update_status()
 
     def paste(self):
         try:
-            self.append_sources(self.root.clipboard_get())
+            self.enqueue(collect_sources(self.root.clipboard_get()))
         except tk.TclError:
             self.status.set("剪贴板中没有文本")
 
@@ -237,7 +265,7 @@ class ExportWindow:
         files = filedialog.askopenfilenames(parent=self.root, title="添加本地音视频或缓存文件",
                                             filetypes=[("媒体文件", "*.mp4 *.mkv *.webm *.mov *.flv *.blv *.m4s *.m4a *.aac *.mp3 *.wav *.ogg *.flac *.avi"),
                                                        ("所有文件", "*.*")])
-        self.append_sources("\n".join(files))
+        self.enqueue(files)
 
     def pick_folder(self):
         folder = filedialog.askdirectory(parent=self.root, title="选择 MP3 保存目录")
@@ -269,26 +297,37 @@ class ExportWindow:
     def show_detail(self):
         selected = self.rows.selection()
         if selected:
-            self.detail.set(self.rows.set(selected[0], "detail"))
+            row = selected[0]
+            self.detail.set(f"{self.rows.set(row, 'source')}  ·  {self.rows.set(row, 'detail')}")
+        else:
+            self.detail.set("选中一项可查看完整来源和导出结果")
 
     def start(self):
         if self.running:
             return
-        sources = collect_sources(self.sources.get("1.0", "end-1c"))
-        if not sources or not self.folder.get().strip():
-            self.status.set("请添加来源" if not sources else "请选择保存目录")
+        self.submit_text()
+        if not self.pending or not self.folder.get().strip():
+            self.status.set("请添加待导出的来源" if not self.pending else "请选择保存目录")
             return
-        folder = Path(self.folder.get().strip()).expanduser().absolute()
-        name = self.name.get().strip()
-        self.rows.delete(*self.rows.get_children())
-        for index, source in enumerate(sources):
-            self.rows.insert("", "end", iid=str(index), values=(source, "等待中", "等待导出"))
-        self.rows.selection_set("0")
+        try:
+            self.run_folder = Path(self.folder.get().strip()).expanduser().absolute()
+        except (OSError, RuntimeError, ValueError):
+            self.status.set("保存目录无效，请重新选择")
+            return
+        self.finished_in_run = 0
         self.stop.clear()
         self._set_running(True)
-        self.status.set(f"正在导出，共 {len(sources)} 项")
-        threading.Thread(target=run_batch, args=(sources, folder, int(self.bitrate.get()), name,
-                                                 self.stop, self.events), daemon=True).start()
+        self.dispatch_pending()
+
+    def dispatch_pending(self):
+        # Only the Tk thread owns row IDs. The worker gets a snapshot; additions
+        # arriving before its done event are dispatched by poll on the next pass.
+        self.active_rows, self.pending = self.pending, []
+        sources = [self.rows.set(row, "source") for row in self.active_rows]
+        threading.Thread(target=run_batch, args=(sources, self.run_folder, int(self.bitrate.get()),
+                                                 self.name.get().strip(), self.stop, self.events),
+                         kwargs={"offset": self.finished_in_run}, daemon=True).start()
+        self.update_status()
         self.root.after(80, self.poll)
 
     def _set_running(self, running):
@@ -296,10 +335,22 @@ class ExportWindow:
         state = "disabled" if running else "normal"
         for control in self.controls:
             control.configure(state=state)
-        self.sources.configure(state=state)
+        self.remove_button.configure(state=state)
+        for control in self.input_controls:
+            control.configure(state="normal")
         self.rate.configure(state="disabled" if running else "readonly")
         self.start_button.configure(state=state)
         self.cancel_button.configure(state="normal" if running else "disabled")
+
+    def update_status(self):
+        if self.running:
+            total = self.finished_in_run + len(self.active_rows) + len(self.pending)
+            self.status.set(f"正在导出，本轮共 {total} 项")
+        else:
+            states = [self.rows.set(i, "state") for i in self.rows.get_children()]
+            self.status.set("  ·  ".join(f"{label} {states.count(label)}" for label in
+                                       ("等待中", "已完成", "失败", "已取消") if label in states)
+                            or "等待添加来源")
 
     def poll(self):
         while True:
@@ -309,23 +360,33 @@ class ExportWindow:
                 self.root.after(80, self.poll)
                 return
             if event[0] == "done":
+                self.finished_in_run += len(self.active_rows)
+                self.active_rows = []
+                if self.pending and not self.stop.is_set():
+                    self.dispatch_pending()
+                    return
                 self._set_running(False)
-                states = [self.rows.set(i, "state") for i in self.rows.get_children()]
-                self.status.set("  ·  ".join(f"{label} {states.count(label)}" for label in
-                                           ("已完成", "失败", "已取消") if label in states))
+                self.update_status()
                 if self.closing:
                     self.root.destroy()
                 return
             _, index, state, detail = event
-            row = str(index)
+            row = self.active_rows[index]
             self.rows.set(row, "state", state)
             self.rows.set(row, "detail", detail)
             self.rows.item(row, tags=(state,))
-            if self.rows.selection() == (row,):
-                self.detail.set(detail)
+            if self.rows.selection()[:1] == (row,):
+                self.show_detail()
 
     def cancel(self):
         self.stop.set()
+        for row in self.pending:
+            self.rows.set(row, "state", "已取消")
+            self.rows.set(row, "detail", "未开始")
+        self.pending.clear()
+        self.show_detail()
+        for control in self.input_controls:
+            control.configure(state="disabled")
         self.cancel_button.configure(state="disabled")
         self.status.set("正在取消，请稍候…")
 
@@ -334,8 +395,11 @@ class ExportWindow:
             self.root.destroy()
         elif not self.closing and messagebox.askyesno("退出导出", "要取消未完成的任务并退出吗？",
                                                       parent=self.root):
-            self.closing = True
-            self.cancel()
+            if self.running:
+                self.closing = True
+                self.cancel()
+            else:
+                self.root.destroy()
 
 
 def main():
